@@ -25,23 +25,23 @@
 
 // ---------------- PID line-following parameters ----------------
 // Base forward speed while following the line (PWM period is 15000)
-#define PWM_BASE 2500
+#define PWM_BASE 4000
 
 // Upper limit for either wheel's duty cycle while following the line.
 // Each wheel's command can range from -PWM_MAX (full reverse) to +PWM_MAX (full forward),
 // so a large correction makes the inner wheel spin backward and the robot pivots.
-#define PWM_MAX 6000
+#define PWM_MAX 5000
 
 // Controller gains, written as fractions (NUM / DEN) so only integer math is used.
 // The error is line_position, about -334 to +334 in units of 0.1 mm.
 // Tuning: set KD_NUM = 0, raise KP until the robot follows but wobbles,
 // then raise KD until the wobble dies out. Leave KI at 0 unless the robot
 // consistently tracks to one side on straights.
-#define KP_NUM 8
+#define KP_NUM 25
 #define KP_DEN 1
 #define KI_NUM 0
 #define KI_DEN 1
-#define KD_NUM 0
+#define KD_NUM 10
 #define KD_DEN 1
 
 // Limit on the accumulated error so the integral term cannot wind up
@@ -76,7 +76,7 @@ static uint32_t Timer_A1_ms_elapsed = 0;
 
 // Minimum time (in ms) to spin at the T-intersection before searching for the line again
 // Tune this so the robot rotates past the T's crossbar (~135 degrees) before it can stop turning
-#define TURN_AROUND_MIN_MS 1000 //600
+#define TURN_AROUND_MIN_MS 1500 //600
 
 // Latest data read from the reflectance sensor and its calculated position
 // Written by Timer_A1_Periodic_Task and read by SysTick_Handler
