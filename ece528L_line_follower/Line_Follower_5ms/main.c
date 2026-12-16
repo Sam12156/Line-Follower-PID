@@ -9,11 +9,9 @@
 #include "inc/Reflectance_Sensor.h"
 #include "inc/Print_Binary.h"
 
-// Set to 1 to print the sensor data, position, and FSM state to the serial terminal
-// TODO: Set to 0 (or remove the debug code in main) before the demo, since the main while loop must be empty
+
 #define DEBUG_PRINT 1
 
-// How often (in ms) a debug line is printed when DEBUG_PRINT is 1
 #define DEBUG_PRINT_PERIOD_MS 100
 
 #if DEBUG_PRINT
@@ -23,47 +21,55 @@
 // Initialize constant PWM duty cycle values for the motors
 #define PWM_NOMINAL 2500
 
-// ---------------- PID line-following parameters ----------------
-// Base forward speed while following the line (PWM period is 15000)
-#define PWM_BASE 4000
+
+// Base forward speed 
+#define PWM_BASE  4000
 
 // Upper limit for either wheel's duty cycle while following the line.
 // Each wheel's command can range from -PWM_MAX (full reverse) to +PWM_MAX (full forward),
 // so a large correction makes the inner wheel spin backward and the robot pivots.
-#define PWM_MAX 5000
+// Kept low on purpose: the robot is missing its front ball caster, so hard braking
+// from a higher speed makes it tip forward and throws off the line sensors.
+#define PWM_MAX 7000
 
 // Controller gains, written as fractions (NUM / DEN) so only integer math is used.
 // The error is line_position, about -334 to +334 in units of 0.1 mm.
 // Tuning: set KD_NUM = 0, raise KP until the robot follows but wobbles,
 // then raise KD until the wobble dies out. Leave KI at 0 unless the robot
 // consistently tracks to one side on straights.
-#define KP_NUM 25
+#define KP_NUM 45
 #define KP_DEN 1
 #define KI_NUM 0
-#define KI_DEN 1
-#define KD_NUM 10
+#define KI_DEN 30
+#define KD_NUM 75
 #define KD_DEN 1
 
 // Limit on the accumulated error so the integral term cannot wind up
 #define INTEGRAL_LIMIT 5000
 
-// ---------------- Lost-line handling (this is how sharp corners are taken) ----------------
-// At a 90 degree corner the robot runs past the corner and the line slides off one side
-// of the sensor bar. While the line is lost, the PID is given this error toward the side
-// the line was last seen on, so it pivots hard toward it until the line is found again.
-// It is bigger than any real reading (max 334) so the inner wheel spins backward.
-// With KP_NUM = 8: 600 -> correction 4800 -> inner wheel -2300, outer wheel +6000 (clamped).
-// Raise it for a tighter, faster pivot; lower it if the robot overshoots the new line.
-#define LOST_LINE_ERROR 600
+// Error smoothing. 
+#define ERROR_FILTER_DIV 1
 
-// The line counts as having left off a side only if the last reading was at least this far
-// off center. If it was closer to the center, the line ended straight ahead (a dead end),
-// so the robot keeps driving straight instead of pivoting.
-#define LOST_LINE_SIDE_MIN 90
+// Softer steering for the smallest step off center.
+#define CENTER_ZONE 50
+#define CENTER_GAIN_NUM 1
+#define CENTER_GAIN_DEN 2
 
-// Number of consecutive straight-ahead dead-end samples (10 ms each) needed to stop
-// once the T-intersection has been explored. Filters out single bad readings.
-#define DEAD_END_STOP_SAMPLES 5
+// Lost-line handling 
+#define LOST_LINE_ERROR 280
+
+
+// When the line is lost, the robot pivots toward the side where an outer sensor last saw the line
+
+// Number of consecutive straight-ahead dead-end samples 
+#define DEAD_END_STOP_SAMPLES 10
+
+// Wheel speed ramp
+#define RAMP_STEP_PER_MS 300
+#define RAMP_ENABLE 1
+
+// How often (in ms) the reflectance sensor is read and the PID runs.
+#define SAMPLE_PERIOD_MS 5
 
 // Initialize a global variable for Timer A1 to keep track of elapsed time in milliseconds
 static uint32_t Timer_A1_ms_elapsed = 0;
@@ -72,11 +78,10 @@ static uint32_t Timer_A1_ms_elapsed = 0;
 
 
 // Number of consecutive 1111_1111b samples required before the T-intersection is accepted
-#define T_INTERSECTION_SAMPLES 3
+#define T_INTERSECTION_SAMPLES 2
 
 // Minimum time (in ms) to spin at the T-intersection before searching for the line again
-// Tune this so the robot rotates past the T's crossbar (~135 degrees) before it can stop turning
-#define TURN_AROUND_MIN_MS 1500 //600
+#define TURN_AROUND_MIN_MS 900
 
 // Latest data read from the reflectance sensor and its calculated position
 // Written by Timer_A1_Periodic_Task and read by SysTick_Handler
@@ -92,19 +97,30 @@ static uint8_t t_intersection_explored = 0;
 // Keeps track of how long the robot has been turning around in milliseconds
 static uint32_t turn_around_ms_elapsed = 0;
 
-// Set by Timer_A1_Periodic_Task when a new sensor sample is ready (every 10 ms),
+// Set by Timer_A1_Periodic_Task when a new sensor sample is ready (every SAMPLE_PERIOD_MS),
 // cleared by the PID controller once it has used that sample
 static volatile uint8_t new_sample = 0;
 
-// PID controller memory
+// PID controller memory.
 static int32_t pid_prev_error = 0;
+static uint8_t pid_prev_valid = 0;
 static int32_t pid_integral = 0;
 
-// Last line_position read while a sensor could still see the line
-static int32_t last_seen_position = 0;
+// Filtered error
+static int32_t filtered_error_x16 = 0;
+
+// Side where the two outermost sensors on one side last saw the line (-1 = left, +1 = right, 0 = none yet)
+static int8_t last_edge_side = 0;
+static uint8_t samples_since_edge = 255;
 
 // Consecutive samples where the line was lost straight ahead (a dead end)
 static uint8_t dead_end_count = 0;
+
+
+static volatile int32_t target_left_pwm = 0;
+static volatile int32_t target_right_pwm = 0;
+static volatile int32_t applied_left_pwm = 0;
+static volatile int32_t applied_right_pwm = 0;
 
 // States of the Line Follower FSM
 typedef enum
@@ -227,14 +243,14 @@ void Timer_A1_Periodic_Task(void)
         debug_print_ready = 1;
     }
 
-    // Start the process of reading the reflectance sensor array every 10 ms (i.e. 10, 20, 30, ...)
-    if ((Timer_A1_ms_elapsed % 10) == 0)
+    // Start the process of reading the reflectance sensor array every SAMPLE_PERIOD_MS (i.e. 5, 10, 15, ...)
+    if ((Timer_A1_ms_elapsed % SAMPLE_PERIOD_MS) == 0)
     {
         Reflectance_Sensor_Start();
     }
 
-    // Finish reading the reflectance sensor sensor array after 1 ms (i.e. 11, 21, 31, ...)
-    if ((Timer_A1_ms_elapsed % 10) == 1)
+    // Finish reading the reflectance sensor sensor array after 1 ms (i.e. 6, 11, 16, ...)
+    if ((Timer_A1_ms_elapsed % SAMPLE_PERIOD_MS) == 1)
     {
         uint8_t Reflectance_Sensor_Data = Reflectance_Sensor_End();
         Detect_Line_Position(Reflectance_Sensor_Data);
@@ -243,7 +259,6 @@ void Timer_A1_Periodic_Task(void)
         line_position = Reflectance_Sensor_Position(Reflectance_Sensor_Data);
         new_sample = 1;
 
-        // Count consecutive T-intersection samples
         if (Reflectance_Sensor_Data == T_INTERSECTION)
         {
             if (t_intersection_count < T_INTERSECTION_SAMPLES)
@@ -268,8 +283,7 @@ Robot_State Get_Next_Line_State(Robot_State state)
         return TURN_AROUND;
     }
 
-    // Stop at the end of the track: the line ended straight ahead (not off a side, which
-    // is a corner) for several samples in a row, after the T-intersection was explored
+    // Stop at the end of the track
     if ((t_intersection_explored == 1) && (dead_end_count >= DEAD_END_STOP_SAMPLES))
     {
         return STOP;
@@ -294,7 +308,6 @@ static int32_t Clamp_PWM(int32_t pwm)
 }
 
 
-// Drive each wheel with a signed command: positive = forward, negative = backward
 static void Motor_Drive_Signed(int32_t left_pwm, int32_t right_pwm)
 {
     if ((left_pwm >= 0) && (right_pwm >= 0))
@@ -318,21 +331,64 @@ static void Motor_Drive_Signed(int32_t left_pwm, int32_t right_pwm)
 }
 
 
-// Clear the PID controller's memory (used when (re)entering LINE_FOLLOW)
+// Set the wheel speeds to ramp toward 
+static void Motor_Set_Target(int32_t left_pwm, int32_t right_pwm)
+{
+    target_left_pwm = left_pwm;
+    target_right_pwm = right_pwm;
+}
+
+
+// Move a value toward a target by at most RAMP_STEP_PER_MS
+static int32_t Ramp_Toward(int32_t current, int32_t target)
+{
+#if !RAMP_ENABLE
+    (void)current;
+    return target;
+#else
+    if (target > current + RAMP_STEP_PER_MS)
+    {
+        return current + RAMP_STEP_PER_MS;
+    }
+    if (target < current - RAMP_STEP_PER_MS)
+    {
+        return current - RAMP_STEP_PER_MS;
+    }
+    return target;
+#endif
+}
+
+
+static void Motor_Ramp_Update(void)
+{
+    applied_left_pwm = Ramp_Toward(applied_left_pwm, target_left_pwm);
+    applied_right_pwm = Ramp_Toward(applied_right_pwm, target_right_pwm);
+
+    if ((applied_left_pwm == 0) && (applied_right_pwm == 0) &&
+        (target_left_pwm == 0) && (target_right_pwm == 0))
+    {
+        Motor_Stop();
+    }
+    else
+    {
+        Motor_Drive_Signed(applied_left_pwm, applied_right_pwm);
+    }
+}
+
+
+// Clear the PID controller's memory
 static void PID_Reset(void)
 {
     pid_prev_error = 0;
+    pid_prev_valid = 0;
     pid_integral = 0;
-    last_seen_position = 0;
+    filtered_error_x16 = 0;
+    last_edge_side = 0;
+    samples_since_edge = 255;
     dead_end_count = 0;
 }
 
 
-// PID line-following controller.
-// error > 0 means the line is to the right of the robot's center, so the left wheel
-// speeds up and the right wheel slows down to curve right (and vice versa).
-// Runs only when a new sensor sample is available (every 10 ms) so the
-// derivative term sees a consistent time step.
 static void Line_Follow_PID(void)
 {
     if (!new_sample)
@@ -343,20 +399,41 @@ static void Line_Follow_PID(void)
 
     int32_t error;
 
-    if (reflectance_data != DEAD_END)
+    // 1 when error comes from a real sensor reading
+    uint8_t error_valid = (reflectance_data != DEAD_END);
+
+    if (error_valid)
     {
         // Line visible: normal PID on the measured position
         error = line_position;
-        last_seen_position = line_position;
         dead_end_count = 0;
+
+        // Remember when the line reaches the outer sensors on only one side
+        uint8_t left_edge = (reflectance_data & 0xC0) && !(reflectance_data & 0x03);
+        uint8_t right_edge = (reflectance_data & 0x03) && !(reflectance_data & 0xC0);
+
+        if (left_edge)
+        {
+            last_edge_side = -1;
+            samples_since_edge = 0;
+        }
+        else if (right_edge)
+        {
+            last_edge_side = 1;
+            samples_since_edge = 0;
+        }
+        else if (samples_since_edge < 255)
+        {
+            samples_since_edge++;
+        }
     }
-    else if (last_seen_position <= -LOST_LINE_SIDE_MIN)
+    else if ((last_edge_side < 0) && (samples_since_edge <= LOST_LINE_MEMORY_SAMPLES))
     {
-        // Line slid off the left side (e.g. past a left corner): pivot hard left
+        // Line slid off the left side: pivot hard left
         error = -LOST_LINE_ERROR;
         dead_end_count = 0;
     }
-    else if (last_seen_position >= LOST_LINE_SIDE_MIN)
+    else if ((last_edge_side > 0) && (samples_since_edge <= LOST_LINE_MEMORY_SAMPLES))
     {
         // Line slid off the right side: pivot hard right
         error = LOST_LINE_ERROR;
@@ -364,7 +441,7 @@ static void Line_Follow_PID(void)
     }
     else
     {
-        // Line ended straight ahead (dead end): keep driving straight
+        // Line ended straight ahead 
         error = 0;
         if (dead_end_count < DEAD_END_STOP_SAMPLES)
         {
@@ -372,20 +449,48 @@ static void Line_Follow_PID(void)
         }
     }
 
-    pid_integral += error;
-    if (pid_integral > INTEGRAL_LIMIT)
+
+    int32_t derivative = 0;
+
+    if (error_valid)
     {
-        pid_integral = INTEGRAL_LIMIT;
+        if (pid_prev_valid)
+        {
+            filtered_error_x16 += (error * 16 - filtered_error_x16) / ERROR_FILTER_DIV;
+        }
+        else
+        {
+            filtered_error_x16 = error * 16;
+        }
+        error = filtered_error_x16 / 16;
+
+        pid_integral += error;
+        if (pid_integral > INTEGRAL_LIMIT)
+        {
+            pid_integral = INTEGRAL_LIMIT;
+        }
+        else if (pid_integral < -INTEGRAL_LIMIT)
+        {
+            pid_integral = -INTEGRAL_LIMIT;
+        }
+
+        if (pid_prev_valid)
+        {
+            derivative = error - pid_prev_error;
+        }
+        pid_prev_error = error;
     }
-    else if (pid_integral < -INTEGRAL_LIMIT)
+    pid_prev_valid = error_valid;
+
+    int32_t p_term = (KP_NUM * error) / KP_DEN;
+
+    // Softer P on the first step off center 
+    if ((error >= -CENTER_ZONE) && (error <= CENTER_ZONE))
     {
-        pid_integral = -INTEGRAL_LIMIT;
+        p_term = (p_term * CENTER_GAIN_NUM) / CENTER_GAIN_DEN;
     }
 
-    int32_t derivative = error - pid_prev_error;
-    pid_prev_error = error;
-
-    int32_t correction = (KP_NUM * error) / KP_DEN
+    int32_t correction = p_term
                        + (KI_NUM * pid_integral) / KI_DEN
                        + (KD_NUM * derivative) / KD_DEN;
 
@@ -397,7 +502,8 @@ static void Line_Follow_PID(void)
     debug_left_pwm = left_pwm;
     debug_right_pwm = right_pwm;
 
-    Motor_Drive_Signed(left_pwm, right_pwm);
+    // The ramp in SysTick_Handler moves the wheels toward these speeds
+    Motor_Set_Target(left_pwm, right_pwm);
 }
 
 
@@ -413,6 +519,8 @@ static void Debug_Print_Status(void)
     int32_t correction = debug_correction;
     int32_t left_pwm = debug_left_pwm;
     int32_t right_pwm = debug_right_pwm;
+    int32_t out_left = applied_left_pwm;
+    int32_t out_right = applied_right_pwm;
     Robot_State state = current_state;
     EnableInterrupts();
 
@@ -426,9 +534,10 @@ static void Debug_Print_Status(void)
     }
     bits[8] = '\0';
 
-    printf("data=%s pos=%4ld err=%4ld corr=%6ld L=%5ld R=%5ld state=%s\r\n",
+    // L/R = what the PID asked for, outL/outR = what the motors are getting after the ramp
+    printf("data=%s pos=%4ld err=%4ld corr=%6ld L=%5ld R=%5ld outL=%5ld outR=%5ld state=%s\r\n",
            bits, (long)position, (long)error, (long)correction,
-           (long)left_pwm, (long)right_pwm, state_name);
+           (long)left_pwm, (long)right_pwm, (long)out_left, (long)out_right, state_name);
 }
 #endif
 
@@ -446,7 +555,8 @@ void SysTick_Handler(void)
 
         case TURN_AROUND:
         {
-            Motor_Right(PWM_NOMINAL, PWM_NOMINAL);
+            // Spin right in place: left wheel forward, right wheel backward
+            Motor_Set_Target(4000, -4000);//Motor_Set_Target(PWM_NOMINAL, -PWM_NOMINAL);
             turn_around_ms_elapsed++;
 
             if ((turn_around_ms_elapsed >= TURN_AROUND_MIN_MS) &&
@@ -461,16 +571,20 @@ void SysTick_Handler(void)
 
         case STOP:
         {
-            Motor_Stop();
+            // Ramp down to 0; Motor_Ramp_Update disables the motors once stopped
+            Motor_Set_Target(0, 0);
         }
         break;
 
         default:
         {
-            Motor_Stop();
+            Motor_Set_Target(0, 0);
             current_state = STOP;
         }
     }
+
+    // Apply the ramp every 1 ms
+    Motor_Ramp_Update();
 }
 
 int main(void)
