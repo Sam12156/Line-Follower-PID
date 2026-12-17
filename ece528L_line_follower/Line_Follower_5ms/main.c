@@ -28,15 +28,9 @@
 // Upper limit for either wheel's duty cycle while following the line.
 // Each wheel's command can range from -PWM_MAX (full reverse) to +PWM_MAX (full forward),
 // so a large correction makes the inner wheel spin backward and the robot pivots.
-// Kept low on purpose: the robot is missing its front ball caster, so hard braking
-// from a higher speed makes it tip forward and throws off the line sensors.
 #define PWM_MAX 7000
 
-// Controller gains, written as fractions (NUM / DEN) so only integer math is used.
-// The error is line_position, about -334 to +334 in units of 0.1 mm.
-// Tuning: set KD_NUM = 0, raise KP until the robot follows but wobbles,
-// then raise KD until the wobble dies out. Leave KI at 0 unless the robot
-// consistently tracks to one side on straights.
+// Controller gains, written as fractions (NUM / DEN) 
 #define KP_NUM 45
 #define KP_DEN 1
 #define KI_NUM 0
