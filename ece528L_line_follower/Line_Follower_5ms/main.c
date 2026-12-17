@@ -60,6 +60,8 @@
 
 
 // When the line is lost, the robot pivots toward the side where an outer sensor last saw the line
+// if that happened within this many samples (5 ms each, so 60 = ~300 ms); otherwise it is a dead end
+#define LOST_LINE_MEMORY_SAMPLES 60
 
 // Number of consecutive straight-ahead dead-end samples 
 #define DEAD_END_STOP_SAMPLES 10
